@@ -55,7 +55,7 @@ private enum Command {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let lidGuard = LidGuard()
     private var powerSource: CFRunLoopSource?
     private var busy = false, quitting = false
@@ -69,6 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return image
     }
     private let popover = NSPopover()
+    private var outsideClick: Any?
+    private var escapeKey: Any?
     private var toggleSwitch: NSSwitch!
     private var headerMark: NSImageView!
     private var captionLabel: NSTextField!
@@ -86,7 +88,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.image = offGlyph
         statusItem.button?.action = #selector(statusClicked)
         statusItem.button?.target = self
-        popover.behavior = .transient
+        // Own dismissal so a second status-button click cannot dismiss and reopen.
+        popover.behavior = .applicationDefined
+        popover.delegate = self
         popover.contentSize = NSSize(width: popoverWidth, height: popoverHeight)
         popover.contentViewController = makeContentController()
         lidGuard.changed = { [weak self] in self?.refresh() }
@@ -120,6 +124,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button else { return }
         NSApp.activate()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        guard popover.isShown else { return }
+        popover.contentViewController?.view.window?.makeKey()
+        removeDismissMonitors()
+        // A menu-bar app may never become active, so resign-active alone is insufficient.
+        outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            self?.popover.performClose(nil)
+        }
+        escapeKey = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53, let self, self.popover.isShown else { return event }
+            self.popover.performClose(nil)
+            return nil
+        }
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        if popover.isShown { popover.performClose(nil) }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        removeDismissMonitors()
+    }
+
+    private func removeDismissMonitors() {
+        if let outsideClick { NSEvent.removeMonitor(outsideClick); self.outsideClick = nil }
+        if let escapeKey { NSEvent.removeMonitor(escapeKey); self.escapeKey = nil }
     }
 
     @objc private func switchToggled(_ sender: NSSwitch) { change(sender.state == .on) }
