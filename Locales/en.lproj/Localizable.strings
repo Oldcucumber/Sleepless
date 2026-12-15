@@ -1,0 +1,14 @@
+"Keep Awake" = "Keep Awake";
+"Normal sleep" = "Normal sleep";
+"Lid closed: brightness 0" = "Lid closed: brightness 0";
+"Battery cutoff" = "Battery cutoff";
+"Launch at login" = "Launch at login";
+"Quit Sleepless" = "Quit Sleepless";
+"Battery at %d%%. Sleepless turned off." = "Battery at %d%%. Sleepless turned off.";
+"Authenticate once to let Sleepless switch lid sleep on and off." = "Authenticate once to let Sleepless switch lid sleep on and off.";
+"Enable keeping your Mac awake" = "Enable keeping your Mac awake";
+"Enable" = "Enable";
+"Not now" = "Not now";
+"Couldn't update Launch at login." = "Couldn't update Launch at login.";
+"State unavailable" = "State unavailable";
+"Could not verify sleep setting." = "Could not verify sleep setting.";

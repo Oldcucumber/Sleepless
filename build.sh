@@ -73,6 +73,8 @@ cp "$REPO/grant.sh" "$REPO/uninstall.sh" "$CONTENTS/Resources/"
 chmod +x "$CONTENTS/Resources/grant.sh" "$CONTENTS/Resources/uninstall.sh"
 rm -rf "$BIN_TMP"
 
+cp -R "$REPO"/Locales/*.lproj "$CONTENTS/Resources/"
+
 # 4. Ad-hoc sign (no Apple Developer ID needed; trust comes from building it yourself).
 echo "==> Ad-hoc signing"
 codesign --force --deep --sign - "$APP"
