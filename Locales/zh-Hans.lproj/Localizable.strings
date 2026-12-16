@@ -4,7 +4,6 @@
 "Battery cutoff" = "低电量时关闭";
 "Launch at login" = "登录时启动";
 "Quit Sleepless" = "退出 Sleepless";
-"Battery at %d%%. Sleepless turned off." = "电量剩余 %d%%，已关闭保持唤醒。";
 "Authenticate once to let Sleepless switch lid sleep on and off." = "请验证一次，以允许 Sleepless 控制合盖睡眠。";
 "Enable keeping your Mac awake" = "允许 Mac 保持唤醒";
 "Enable" = "启用";
@@ -12,3 +11,5 @@
 "Couldn't update Launch at login." = "无法更改登录启动设置。";
 "State unavailable" = "无法读取睡眠状态";
 "Could not verify sleep setting." = "未能确认睡眠设置";
+"Paused · Low battery" = "低电量暂停，接电后恢复";
+"Display hold unavailable" = "显示器防休眠暂不可用";

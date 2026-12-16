@@ -1,4 +1,4 @@
-// Local Sleepless. The switch mirrors the global SleepDisabled flag.
+// Keep the user preference independent of the temporary system power state.
 import AppKit
 import ServiceManagement
 import UserNotifications
@@ -6,6 +6,7 @@ import IOKit.ps
 import IOKit.pwr_mgt
 
 private func L(_ key: String) -> String { NSLocalizedString(key, comment: "") }
+private let requestedKey = "keepAwakeRequested"
 private let floorKey = "batteryFloorPercent"
 private let floorMin = 5, floorMax = 50
 private final class FlippedView: NSView { override var isFlipped: Bool { true } }
@@ -30,6 +31,17 @@ struct Battery {
             return Battery(draining: draining, percent: current * 100 / max)
         }
         return fallback
+    }
+}
+
+struct AwakePolicy {
+    let requested: Bool
+    let paused: Bool
+    var target: Bool { requested && !paused }
+
+    init(requested: Bool, battery: Battery, limit: Int) {
+        self.requested = requested
+        paused = requested && battery.below(limit)
     }
 }
 
@@ -78,12 +90,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var floorSlider: NSSlider!
     private var loginSwitch: NSSwitch!
     private var batteryFloorPercent = 15
-    private var isOn = false
+    private var requested = false
+    private var retryAfter: Date?
+    private var watchdog: Timer?
     private let popoverWidth: CGFloat = 296, popoverHeight: CGFloat = 210
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         batteryFloorPercent = min(max(UserDefaults.standard.object(forKey: floorKey) as? Int ?? 15, floorMin), floorMax)
+        let defaults = UserDefaults.standard
+        requested = defaults.object(forKey: requestedKey) as? Bool ?? (lidGuard.sleepDisabled == true)
+        defaults.set(requested, forKey: requestedKey)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = offGlyph
         statusItem.button?.action = #selector(statusClicked)
@@ -100,15 +117,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue()
         if let powerSource {
             CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .commonModes)
-        } else {
-            // Only fall back to sampling if IOKit could not register power events.
-            let fallback = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.refresh() }
-            }
-            fallback.tolerance = 5
         }
+        updateWatchdog()
         let workspace = NSWorkspace.shared.notificationCenter
-        for event in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+        for event in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             workspace.addObserver(self, selector: #selector(resync), name: event, object: nil)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(resync),
@@ -151,7 +163,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let escapeKey { NSEvent.removeMonitor(escapeKey); self.escapeKey = nil }
     }
 
-    @objc private func switchToggled(_ sender: NSSwitch) { change(sender.state == .on) }
+    // IOKit can miss a reset caused by another process. Only sample while
+    // requested, or while a failed off command still needs attention.
+    private func updateWatchdog() {
+        let needed = requested || retryAfter != nil
+        if !needed { watchdog?.invalidate(); watchdog = nil; return }
+        guard watchdog == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        timer.tolerance = 5
+        watchdog = timer
+    }
+
+    @objc private func switchToggled(_ sender: NSSwitch) {
+        requested = sender.state == .on
+        UserDefaults.standard.set(requested, forKey: requestedKey)
+        retryAfter = nil
+        updateWatchdog()
+        reconcile(interactive: true)
+    }
     @objc private func floorSliderChanged(_ sender: NSSlider) {
         batteryFloorPercent = Int(sender.doubleValue.rounded())
         UserDefaults.standard.set(batteryFloorPercent, forKey: floorKey)
@@ -160,55 +191,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         perform(#selector(refresh), with: nil, afterDelay: 0.25)
     }
 
-    @objc private func refresh() {
-        guard !busy, !quitting else { return }
-        guard let on = lidGuard.sleepDisabled else { captionLabel.stringValue = L("State unavailable"); return }
-        render(on)
-        if on {
-            let battery = Battery.snapshot()
-            if battery.below(batteryFloorPercent) { change(false, cutoff: battery.percent) }
+    @objc private func refresh() { reconcile(interactive: false) }
+
+    private func reconcile(interactive: Bool) {
+        guard !quitting else { return }
+        guard !busy else { return }
+        toggleSwitch.state = requested ? .on : .off
+        guard let actual = lidGuard.sleepDisabled else {
+            captionLabel.stringValue = L("State unavailable")
+            return
         }
+        let policy = AwakePolicy(requested: requested, battery: Battery.snapshot(), limit: batteryFloorPercent)
+        // With the switch off, leave new assertions from other apps alone.
+        // Explicit cancellation and quitting still clear the global setting.
+        let manage = requested || interactive || retryAfter != nil
+        lidGuard.observe(actual)
+        if manage && actual != policy.target {
+            if let retryAfter, Date() < retryAfter { return }
+            change(policy.target, interactive: interactive)
+            return
+        }
+        retryAfter = nil
+        updateWatchdog()
+        render(policy)
     }
 
-    private func render(_ on: Bool) {
-        isOn = on
+    private func render(_ policy: AwakePolicy) {
+        let on = policy.target
         lidGuard.enable(on)
+        let caption = policy.paused ? L("Paused · Low battery") :
+            (on ? L("Lid closed: brightness 0") : L("Normal sleep"))
         statusItem.button?.image = on ? onGlyph : offGlyph
-        statusItem.button?.toolTip = "Sleepless · " + (on ? L("Keep Awake") : L("Normal sleep"))
-        toggleSwitch.state = on ? .on : .off
+        statusItem.button?.toolTip = "Sleepless · " + caption
+        toggleSwitch.state = policy.requested ? .on : .off
         headerMark.image = on ? onGlyph : offGlyph
         headerMark.contentTintColor = on ? .white : .secondaryLabelColor
         headerMark.layer?.backgroundColor = (on ? NSColor.controlAccentColor : NSColor.quaternaryLabelColor).cgColor
         floorValueLabel.stringValue = "\(batteryFloorPercent)%"
-        captionLabel.stringValue = on ? L("Lid closed: brightness 0") : L("Normal sleep")
+        captionLabel.stringValue = on && !lidGuard.displayHeld ? L("Display hold unavailable") : caption
     }
 
-    private func change(_ on: Bool, cutoff: Int? = nil) {
+    private func change(_ on: Bool, interactive: Bool = false) {
         guard !busy else { return }
         busy = true
         toggleSwitch.isEnabled = false
         Task {
             var result = await Command.set(on)
-            if on && result.0 != 0 && !quitting &&
+            if interactive && result.0 != 0 && !quitting &&
                ["password is required", "not allowed", "may not run"].contains(where: result.1.contains) {
-                if await installGrantViaAuth() { result = await Command.set(true) }
+                if await installGrantViaAuth() { result = await Command.set(on) }
             }
             for _ in 0..<5 {
                 guard result.0 == 0 && lidGuard.sleepDisabled != on else { break }
                 try? await Task.sleep(for: .milliseconds(100))
             }
-            let actual = lidGuard.sleepDisabled
-            let success = result.0 == 0 && actual == on
+            let success = result.0 == 0 && lidGuard.sleepDisabled == on
             busy = false
             toggleSwitch.isEnabled = true
-            render(actual ?? isOn)
-            if !success { notify(L("Could not verify sleep setting.")) }
-            else if let cutoff { notify(String(format: L("Battery at %d%%. Sleepless turned off."), cutoff)) }
             if quitting {
                 if on { change(false); return }
-                quitting = success
+                if !success { quitting = false; notify(L("Could not verify sleep setting.")) }
                 NSApp.reply(toApplicationShouldTerminate: success)
-            } else if on && actual == true { refresh() }
+                return
+            }
+            if !success {
+                retryAfter = Date().addingTimeInterval(10)
+                updateWatchdog()
+                if !on { lidGuard.enable(false) }
+                notify(L("Could not verify sleep setting."))
+                return
+            }
+            retryAfter = nil
+            // Power or threshold may have changed during the async command.
+            refresh()
         }
     }
 
@@ -418,8 +473,17 @@ final class LidGuard {
         if result != kIOReturnSuccess { NSLog("Lid registration failed: %d", result) }
     }
 
+    func observe(_ actual: Bool) { knownSleep = actual }
+    var displayHeld: Bool { assertion != 0 }
+
     func enable(_ on: Bool) {
-        knownSleep = on
+        if on && assertion != 0 {
+            let info = IOPMAssertionCopyProperties(assertion)?.takeRetainedValue() as? [String: Any]
+            if info == nil || info?["AssertLevel"] as? Int == 0 {
+                IOPMAssertionRelease(assertion)
+                assertion = 0
+            }
+        }
         guard active != on || lastClosed == nil || (on && assertion == 0) else { sync(); return }
         active = on
         if on && assertion == 0 {

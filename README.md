@@ -1,3 +1,9 @@
+> **Personal fork** · Build from this repository. The upstream guide below describes the original release. This fork removes timers and Low Power Mode triggers.
+>
+> Keep Awake remembers your choice. Enable Launch at Login to restore it after signing in. Battery power below the cutoff pauses the session. Connecting power or reaching the cutoff resumes it. Switching off stays off across charging and restarts. Quitting releases sleep prevention until the next launch.
+>
+> While active, the app prevents idle display sleep and sets built-in brightness to zero on lid close, restoring it on open. Dimming does not lock the screen.
+
 <!-- Language switcher. Keep this row identical across every README.<lang>.md. -->
 <p align="center">
   <b>English</b> &nbsp;·&nbsp;
