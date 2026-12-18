@@ -1,5 +1,6 @@
 // Keep the user preference independent of the temporary system power state.
 import AppKit
+import CoreAudio
 import ServiceManagement
 import UserNotifications
 import IOKit.ps
@@ -93,7 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var requested = false
     private var retryAfter: Date?
     private var watchdog: Timer?
-    private let popoverWidth: CGFloat = 296, popoverHeight: CGFloat = 210
+    private let popoverWidth: CGFloat = 296, popoverHeight: CGFloat = 250
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -110,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
         popover.contentSize = NSSize(width: popoverWidth, height: popoverHeight)
         popover.contentViewController = makeContentController()
+        lidGuard.syncAudio()
         lidGuard.changed = { [weak self] in self?.refresh() }
         powerSource = IOPSNotificationCreateRunLoopSource({ ctx in
             guard let ctx else { return }
@@ -314,6 +316,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return await Command.run("/usr/bin/osascript", ["-e", osa]).0 == 0
     }
 
+    @objc private func muteToggled(_ sender: NSSwitch) {
+        lidGuard.audio.enabled = sender.state == .on
+        lidGuard.syncAudio()
+    }
+
     @objc private func loginToggled(_ sender: NSSwitch) {
         do {
             if sender.state == .on { try SMAppService.mainApp.register() }
@@ -374,19 +381,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         floorSlider.frame = NSRect(x: inset-2, y: 96, width: w-2*inset+4, height: 22)
         root.addSubview(floorSlider)
         divider(128)
-        _ = label(L("Launch at login"), inset, 142, 200)
-        loginSwitch = toggle(150, L("Launch at login"), #selector(loginToggled(_:)))
+        let title = L("Mute built-in speakers on close")
+        _ = label(title, inset, 142, 211)
+        let mute = toggle(150, title, #selector(muteToggled(_:)))
+        mute.state = lidGuard.audio.enabled ? .on : .off
+        mute.toolTip = L("Playback and headphones are unaffected.")
+        _ = label(L("Launch at login"), inset, 182, 200)
+        loginSwitch = toggle(190, L("Launch at login"), #selector(loginToggled(_:)))
         loginSwitch.state = loginItemEnabled() ? .on : .off
-        divider(171)
+        divider(211)
         let quit = NSButton(title: L("Quit Sleepless"), target: self, action: #selector(quit))
         quit.isBordered = false
         quit.alignment = .left
         quit.font = .systemFont(ofSize: 13)
         quit.keyEquivalent = "q"
         quit.keyEquivalentModifierMask = .command
-        quit.frame = NSRect(x: inset, y: 178, width: w-2*inset, height: 24)
+        quit.frame = NSRect(x: inset, y: 218, width: w-2*inset, height: 24)
         root.addSubview(quit)
-        let shortcut = label("⌘Q", w-inset-34, 182, 34, .systemFont(ofSize: 12), .secondaryLabelColor)
+        let shortcut = label("⌘Q", w-inset-34, 222, 34, .systemFont(ofSize: 12), .secondaryLabelColor)
         shortcut.alignment = .right
         let vc = NSViewController()
         vc.view = root
@@ -426,6 +438,7 @@ struct LidBrightness {
 
 @MainActor
 final class LidGuard {
+    let audio = LidAudio()
     private typealias Read = @convention(c) (UInt32, UnsafeMutablePointer<Float>) -> Int32
     private typealias Write = @convention(c) (UInt32, Float) -> Int32
     private var read: Read?
@@ -451,6 +464,9 @@ final class LidGuard {
         sync()
     }
     func recheck() { sync(force: true) }
+    func syncAudio() {
+        if let lid = flag("AppleClamshellState") { audio.sync(lid: lid, force: true) }
+    }
 
     init() {
         panel = LidBrightness(saved: (UserDefaults.standard.object(forKey: key) as? NSNumber)?.floatValue)
@@ -498,9 +514,11 @@ final class LidGuard {
     }
 
     private func sync(force: Bool = false) {
+        let physical = flag("AppleClamshellState")
+        if let physical { audio.sync(lid: physical, force: force) }
         var closed = false
         if active {
-            guard let state = flag("AppleClamshellState") else { return }
+            guard let state = physical else { return }
             closed = state
         }
         if !force && lastClosed == closed { return }
@@ -542,9 +560,141 @@ final class LidGuard {
 
     func stop() {
         enable(false)
+        audio.stop()
         cancelRetries()
         if token != 0 { IOObjectRelease(token) }
         if let port { IONotificationPortDestroy(port) }
         if domain != 0 { IOObjectRelease(domain) }
+    }
+}
+
+
+struct Speaker {
+    let id: AudioDeviceID
+    static let output = kAudioObjectPropertyScopeOutput
+    static let global = kAudioObjectPropertyScopeGlobal
+    static func address(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope) -> AudioObjectPropertyAddress {
+        .init(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+    func number(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope) -> UInt32? {
+        var a = Self.address(selector, scope), size: UInt32 = 4, value: UInt32 = 0
+        guard AudioObjectGetPropertyData(id, &a, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+    var uid: String? {
+        var a = Self.address(kAudioDevicePropertyDeviceUID, Self.global)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        guard AudioObjectGetPropertyData(id, &a, 0, nil, &size, &value) == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
+    }
+    static func devices() -> [Speaker] {
+        var a = address(kAudioHardwarePropertyDevices, global), size: UInt32 = 0
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size)/4)
+        let status = ids.withUnsafeMutableBytes { AudioObjectGetPropertyData(system, &a, 0, nil, &size, $0.baseAddress!) }
+        return status == noErr ? ids.prefix(Int(size)/4).map { Speaker(id: $0) } : []
+    }
+}
+
+extension Speaker {
+    // Fail closed on shared headphone routes and unknown hardware. Never use
+    // the default output as a substitute for the physical speaker.
+    var internalSpeaker: Bool {
+        number(kAudioDevicePropertyTransportType, Self.global) == kAudioDeviceTransportTypeBuiltIn
+            && uid == "BuiltInSpeakerDevice"
+            && number(kAudioDevicePropertyDataSource, Self.output) == 0x6973706b // 'ispk'
+    }
+    var muted: Bool? { number(kAudioDevicePropertyMute, Self.output).map { $0 != 0 } }
+    func setMuted(_ mute: Bool) -> Bool {
+        var a = Self.address(kAudioDevicePropertyMute, Self.output)
+        var writable = DarwinBoolean(false), value: UInt32 = mute ? 1 : 0
+        guard internalSpeaker, AudioObjectIsPropertySettable(id, &a, &writable) == noErr,
+              writable.boolValue else { return false }
+        return AudioObjectSetPropertyData(id, &a, 0, nil, 4, &value) == noErr
+    }
+}
+
+struct MuteSession {
+    var previous: Bool?
+    mutating func apply(closed: Bool, current: Bool, write: (Bool) -> Bool) -> Bool {
+        if closed {
+            if previous == nil { previous = current }
+            return current || write(true)
+        }
+        guard let previous else { return true }
+        guard current == previous || write(previous) else { return false }
+        self.previous = nil
+        return true
+    }
+}
+
+@MainActor
+final class LidAudio {
+    private let savedKey = "speakerMutedBeforeLidClose"
+    private let enabledKey = "muteSpeakersWithLid"
+    private var session = MuteSession()
+    private var closed: Bool?
+    private var retries = [DispatchWorkItem]()
+    private var listener: AudioObjectPropertyListenerBlock?
+    private let selectors = [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice]
+    private let system = AudioObjectID(kAudioObjectSystemObject)
+    var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+    }
+
+    init() {
+        session.previous = UserDefaults.standard.object(forKey: savedKey) as? Bool
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in self?.sync(force: true) }
+        }
+        listener = block
+        for selector in selectors {
+            var a = Speaker.address(selector, Speaker.global)
+            AudioObjectAddPropertyListenerBlock(system, &a, .main, block)
+        }
+    }
+
+    func sync(lid: Bool? = nil, force: Bool = false) {
+        guard force || lid != closed else { return }
+        if let lid { closed = lid }
+        retries.forEach { $0.cancel() }
+        retries.removeAll()
+        guard let closed else { return }
+        let mute = enabled && closed
+        guard !apply(mute) else { return }
+        for delay in [0.5, 2.0, 5.0] {
+            let job = DispatchWorkItem { [weak self] in
+                guard let self, self.apply(mute) else { return }
+                self.retries.forEach { $0.cancel() }
+                self.retries.removeAll()
+            }
+            retries.append(job)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: job)
+        }
+    }
+
+    private func apply(_ mute: Bool) -> Bool {
+        guard mute || session.previous != nil else { return true }
+        guard let device = Speaker.devices().first(where: { $0.internalSpeaker }),
+              let current = device.muted else { return false }
+        if mute && session.previous == nil { UserDefaults.standard.set(current, forKey: savedKey) }
+        let ok = session.apply(closed: mute, current: current, write: device.setMuted)
+        if session.previous == nil { UserDefaults.standard.removeObject(forKey: savedKey) }
+        return ok
+    }
+
+    func stop() {
+        if let listener {
+            for selector in selectors {
+                var a = Speaker.address(selector, Speaker.global)
+                AudioObjectRemovePropertyListenerBlock(system, &a, .main, listener)
+            }
+        }
+        retries.forEach { $0.cancel() }
+        closed = false
+        _ = apply(false)
     }
 }

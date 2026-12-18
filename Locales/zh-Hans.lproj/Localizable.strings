@@ -13,3 +13,5 @@
 "Could not verify sleep setting." = "未能确认睡眠设置";
 "Paused · Low battery" = "低电量暂停，接电后恢复";
 "Display hold unavailable" = "显示器防休眠暂不可用";
+"Mute built-in speakers on close" = "合盖时静音内置扬声器";
+"Playback and headphones are unaffected." = "不暂停播放，不改变耳机和外接设备的音量。";

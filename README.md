@@ -3,6 +3,8 @@
 > Keep Awake remembers your choice. Enable Launch at Login to restore it after signing in. Battery power below the cutoff pauses the session. Connecting power or reaching the cutoff resumes it. Switching off stays off across charging and restarts. Quitting releases sleep prevention until the next launch.
 >
 > While active, the app prevents idle display sleep and sets built-in brightness to zero on lid close, restoring it on open. Dimming does not lock the screen.
+>
+> The independent **Mute built-in speakers on close** switch defaults to on. It restores the prior speaker mute state on open without pausing playback or changing the output route or volume. It skips unrecognized hardware and external outputs.
 
 <!-- Language switcher. Keep this row identical across every README.<lang>.md. -->
 <p align="center">
